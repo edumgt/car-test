@@ -1,6 +1,11 @@
 import React, { useEffect, useRef } from 'react';
-import { CURB_SEGMENTS, S_COURSE_GEOMETRY, T_COURSE_LAYOUT } from '../sim/courseData';
-import type { CourseId, Vec2 } from '../sim/types';
+import {
+  CENTER_LANE_LAYOUT,
+  CURB_SEGMENTS,
+  S_COURSE_GEOMETRY,
+  T_COURSE_LAYOUT,
+} from '../sim/courseData';
+import type { CourseId, TrafficSignalColor, Vec2 } from '../sim/types';
 
 interface CourseMinimapProps {
   vehicleX: number;
@@ -8,6 +13,8 @@ interface CourseMinimapProps {
   vehicleYaw: number;
   courseId: CourseId;
   tConfirmed: boolean;
+  hillConfirmed?: boolean;
+  signalColor?: TrafficSignalColor;
   trailPoints?: Vec2[];
 }
 
@@ -17,6 +24,8 @@ export const CourseMinimap: React.FC<CourseMinimapProps> = ({
   vehicleYaw,
   courseId,
   tConfirmed,
+  hillConfirmed = false,
+  signalColor = 'green',
   trailPoints,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -39,6 +48,29 @@ export const CourseMinimap: React.FC<CourseMinimapProps> = ({
     const mapX = (wx: number) => ((wx + 32) / 66) * (w - 16) + 8;
     const mapZ = (wz: number) => ((wz + 28) / 52) * (h - 16) + 8;
 
+    // Draw Center Hill Ramp & Hill Stop Zone
+    const c = CENTER_LANE_LAYOUT;
+    ctx.fillStyle =
+      courseId === 'mock-exam' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(148, 163, 184, 0.08)';
+    ctx.fillRect(
+      mapX(c.minX),
+      mapZ(c.rampEndZ),
+      mapX(c.maxX) - mapX(c.minX),
+      mapZ(c.rampStartZ) - mapZ(c.rampEndZ)
+    );
+    const hz = c.hillStopZone;
+    ctx.fillStyle = hillConfirmed
+      ? 'rgba(16, 185, 129, 0.5)'
+      : courseId === 'mock-exam'
+        ? 'rgba(245, 158, 11, 0.4)'
+        : 'rgba(245, 158, 11, 0.16)';
+    ctx.fillRect(
+      mapX(hz.minX),
+      mapZ(hz.minZ),
+      mapX(hz.maxX) - mapX(hz.minX),
+      mapZ(hz.maxZ) - mapZ(hz.minZ)
+    );
+
     // Draw T-course confirmation bay
     const pad = T_COURSE_LAYOUT.confirmLineZone;
     ctx.fillStyle = tConfirmed ? 'rgba(16, 185, 129, 0.45)' : 'rgba(56, 189, 248, 0.28)';
@@ -51,7 +83,10 @@ export const CourseMinimap: React.FC<CourseMinimapProps> = ({
 
     // Draw S-course centerline subtly
     ctx.beginPath();
-    ctx.strokeStyle = courseId === 's-course' || courseId === 'combined' ? 'rgba(56, 189, 248, 0.45)' : 'rgba(148, 163, 184, 0.2)';
+    ctx.strokeStyle =
+      courseId === 's-course' || courseId === 'combined' || courseId === 'mock-exam'
+        ? 'rgba(56, 189, 248, 0.45)'
+        : 'rgba(148, 163, 184, 0.2)';
     ctx.lineWidth = 1.5;
     S_COURSE_GEOMETRY.centerline.forEach((pt, idx) => {
       if (idx === 0) ctx.moveTo(mapX(pt.x), mapZ(pt.z));
@@ -62,16 +97,26 @@ export const CourseMinimap: React.FC<CourseMinimapProps> = ({
     // Draw all curb sensor segments
     for (const seg of CURB_SEGMENTS) {
       const isActive =
-        courseId === 'combined' ||
+        courseId === 'mock-exam' ||
+        (courseId === 'combined' && seg.course !== 'center') ||
         (courseId === 't-course' && seg.course === 't-course') ||
         (courseId === 's-course' && seg.course === 's-course');
       ctx.beginPath();
-      ctx.strokeStyle = isActive ? '#f5c418' : 'rgba(245, 196, 24, 0.25)';
-      ctx.lineWidth = isActive ? 2.2 : 1.2;
+      ctx.strokeStyle = isActive ? '#f5c418' : 'rgba(245, 196, 24, 0.22)';
+      ctx.lineWidth = isActive ? 2.1 : 1.1;
       ctx.moveTo(mapX(seg.ax), mapZ(seg.az));
       ctx.lineTo(mapX(seg.bx), mapZ(seg.bz));
       ctx.stroke();
     }
+
+    // Live Center Signal Dot
+    const sigX = mapX(c.centerX);
+    const sigZ = mapZ(c.signalCrossZ);
+    ctx.beginPath();
+    ctx.arc(sigX, sigZ, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle =
+      signalColor === 'red' ? '#ef4444' : signalColor === 'yellow' ? '#facc15' : '#22c55e';
+    ctx.fill();
 
     // Draw recorded replay trajectory trail if provided
     if (trailPoints && trailPoints.length >= 2) {
@@ -87,11 +132,12 @@ export const CourseMinimap: React.FC<CourseMinimapProps> = ({
       ctx.stroke();
     }
 
-    // Labels for T and S sectors
-    ctx.font = '700 10px Outfit, sans-serif';
+    // Labels for T, Center, and S sectors
+    ctx.font = '700 9px Outfit, sans-serif';
     ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
     ctx.textAlign = 'center';
     ctx.fillText('T', mapX(-18), mapZ(-19));
+    ctx.fillText('경사', mapX(-1), mapZ(-19));
     ctx.fillText('S', mapX(16), mapZ(-23));
 
     // Draw vehicle icon oriented to vehicleYaw (0 = North = -Y on canvas)
@@ -109,7 +155,7 @@ export const CourseMinimap: React.FC<CourseMinimapProps> = ({
     ctx.fillStyle = '#38bdf8';
     ctx.fillRect(-2.6, -6.2, 5.2, 2.8);
     ctx.restore();
-  }, [vehicleX, vehicleZ, vehicleYaw, courseId, tConfirmed, trailPoints]);
+  }, [vehicleX, vehicleZ, vehicleYaw, courseId, tConfirmed, hillConfirmed, signalColor, trailPoints]);
 
   return (
     <div
@@ -118,14 +164,15 @@ export const CourseMinimap: React.FC<CourseMinimapProps> = ({
     >
       <canvas
         ref={canvasRef}
-        width={156}
-        height={120}
+        width={168}
+        height={124}
         className="block rounded"
         data-testid="course-minimap"
       />
       <div className="mt-1 flex items-center justify-between px-1 text-[10px] text-slate-400">
-        <span>T코스 (서)</span>
-        <span>S코스 (동)</span>
+        <span>T(서)</span>
+        <span>경사(중)</span>
+        <span>S(동)</span>
       </div>
     </div>
   );

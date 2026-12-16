@@ -7,8 +7,10 @@ import {
   setVehicleGear,
   steeringAngleToTurns,
   stepVehiclePhysics,
+  toggleVehicleHeadlights,
   VEHICLE_SPEC,
 } from './vehiclePhysics';
+import { getGroundProfile } from './courseData';
 
 test('idle vehicle remains completely stationary with zero drift', () => {
   const v = createInitialVehicleState(-18, 16, 0);
@@ -43,7 +45,6 @@ test('reversing with right steering swings tail right (+X) for T-course right-si
   for (let i = 0; i < 90; i++) {
     stepVehiclePhysics(v, { throttle: false, brake: true, steerLeft: false, steerRight: true }, 1 / 60);
   }
-  // Reversing with front wheels right swings rear toward +X (right) and increases yaw toward +PI/2 (nose faces -X)
   assert.ok(v.speed < -1.0, `Expected reverse speed < -1, got ${v.speed}`);
   assert.ok(v.yaw > 0.3, `Expected yaw to increase toward +PI/2, got ${v.yaw}`);
   assert.ok(v.x > -18.0, `Expected vehicle to back toward +X bay, got ${v.x}`);
@@ -89,3 +90,25 @@ test('wheel positions and predicted arcs return valid geometry', () => {
   assert.equal(arcs.right.length, 11);
   assert.ok(arcs.left[10].z < arcs.left[0].z);
 });
+
+test('hill ramp profile produces positive pitch and slope gravity rollback when unbraked', () => {
+  const profile = getGroundProfile(-1.0, 11.0, 0);
+  assert.ok(profile.height > 0.1, `Expected height > 0.1 on ramp, got ${profile.height}`);
+  assert.ok(profile.pitch > 0.05, `Expected positive nose-up pitch, got ${profile.pitch}`);
+  assert.ok(profile.slopeSin > 0.05, `Expected positive slopeSin, got ${profile.slopeSin}`);
+
+  const v = createInitialVehicleState(-1.0, 11.0, 0);
+  for (let i = 0; i < 30; i++) {
+    stepVehiclePhysics(
+      v,
+      { throttle: false, brake: false, steerLeft: false, steerRight: false },
+      1 / 60,
+      profile.slopeSin
+    );
+  }
+  assert.ok(v.speed < -0.1, `Expected unbraked car to roll backward on hill, got ${v.speed}`);
+
+  toggleVehicleHeadlights(v);
+  assert.equal(v.headlights, true);
+});
+

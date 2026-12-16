@@ -187,8 +187,34 @@ export class DrivingAudioEngine {
     this.playTone(311.13, 0.42, 'sawtooth', 0.22, 0.24);
   }
 
+  public playHazardAlert(): void {
+    // Urgent Korean functional test "돌발!" double alarm
+    this.playTone(980, 0.14, 'square', 0.25, 0);
+    this.playTone(1320, 0.16, 'square', 0.25, 0.16);
+    this.playTone(980, 0.16, 'square', 0.25, 0.34);
+  }
+
+  public speakKorean(text: string): void {
+    if (this.muted || this.paused) return;
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = 'ko-KR';
+        utter.rate = 1.05;
+        utter.volume = 0.85;
+        window.speechSynthesis.speak(utter);
+      }
+    } catch {
+      // Ignore speech synthesis restrictions in headless browsers
+    }
+  }
+
   public dispose(): void {
     try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
       this.engineOsc1?.stop();
       this.engineOsc2?.stop();
       void this.ctx?.close();

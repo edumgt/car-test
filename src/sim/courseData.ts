@@ -1,13 +1,103 @@
-import type { CourseId, CourseMetadata, CurbSegment, GateLine, GuideMarker, RectZone, Vec2 } from './types';
+import type {
+  CheckpointPreset,
+  CourseId,
+  CourseMetadata,
+  CurbSegment,
+  GateLine,
+  GuideMarker,
+  RectZone,
+  Vec2,
+} from './types';
 
 /**
  * Korean Driver's License Functional Test Practice Ground (한국 운전면허 장내기능시험장)
  *
- * Unified 80m x 64m paved test yard:
+ * Unified 84m x 68m paved test yard:
  * - West sector (x in [-22, -7], z in [-16, +18]): T-Course (직각주차, rotated-T '├' geometry)
+ * - Center sector (x in [-3.4, +1.4], z in [-18, +21]): Start Check + 3D Hill Ramp (경사로) + Signal Intersection (신호 교차로) + Hazard Zone
  * - East sector (x in [+10, +32], z in [-22, +22]): S-Course (굴절/곡선코스, C1-continuous 3-arc S-curve)
- * - North connector road (z ~ -22): Links T-course exit to S-course north entry for Combined Test
+ * - North connector road (z ~ -22): Links Center / T-course exit / S-course north entry
  */
+
+export const CENTER_LANE_LAYOUT = {
+  centerX: -1.0,
+  minX: -3.4,
+  maxX: 1.4, // 4.8m wide lane
+  startZ: 20.5,
+  startCheckExitZ: 17.2,
+  rampStartZ: 14.5, // begins ascending North (-Z)
+  rampPeakStartZ: 7.5, // reaches peak y = 1.02m
+  rampPeakEndZ: 4.5,
+  rampEndZ: -2.0, // returns to ground y = 0
+  rampHeight: 1.02,
+  hillStopZone: {
+    id: 'center-hill-stop',
+    minX: -3.1,
+    maxX: 1.1,
+    minZ: 7.8,
+    maxZ: 11.4,
+  } satisfies RectZone,
+  signalStopZ: -5.8,
+  signalCrossZ: -8.8,
+  hazardTriggerZ: -12.8,
+};
+
+/**
+ * Smooth ground elevation at world (x, z) for the 3D central hill ramp.
+ */
+export function getGroundHeightAt(x: number, z: number): number {
+  const c = CENTER_LANE_LAYOUT;
+  if (x < c.minX - 0.35 || x > c.maxX + 0.35) return 0;
+  if (z >= c.rampStartZ || z <= c.rampEndZ) return 0;
+
+  if (z <= c.rampStartZ && z > c.rampPeakStartZ) {
+    // Smooth S-curve ascent from z=14.5 (0) to z=7.5 (rampHeight)
+    const u = (c.rampStartZ - z) / (c.rampStartZ - c.rampPeakStartZ);
+    const smooth = 0.5 - 0.5 * Math.cos(Math.PI * u);
+    return c.rampHeight * smooth;
+  }
+  if (z <= c.rampPeakStartZ && z >= c.rampPeakEndZ) {
+    return c.rampHeight;
+  }
+  // Smooth S-curve descent from z=4.5 (rampHeight) to z=-2.0 (0)
+  const u = (c.rampPeakEndZ - z) / (c.rampPeakEndZ - c.rampEndZ);
+  const smooth = 0.5 + 0.5 * Math.cos(Math.PI * u);
+  return c.rampHeight * smooth;
+}
+
+/**
+ * Returns vehicle ground elevation (average of front/rear axle contact heights),
+ * pitch angle (radians, + = nose up), and longitudinal slope sin along forward heading.
+ */
+export function getGroundProfile(
+  x: number,
+  z: number,
+  yaw: number
+): { height: number; pitch: number; slopeSin: number } {
+  const c = CENTER_LANE_LAYOUT;
+  if (
+    x < c.minX - 1.2 ||
+    x > c.maxX + 1.2 ||
+    z > c.rampStartZ + 1.8 ||
+    z < c.rampEndZ - 1.8
+  ) {
+    return { height: 0, pitch: 0, slopeSin: 0 };
+  }
+  const fwdX = -Math.sin(yaw);
+  const fwdZ = -Math.cos(yaw);
+  const halfWheelbase = 1.35;
+  const hFront = getGroundHeightAt(x + fwdX * halfWheelbase, z + fwdZ * halfWheelbase);
+  const hRear = getGroundHeightAt(x - fwdX * halfWheelbase, z - fwdZ * halfWheelbase);
+  const dh = hFront - hRear;
+  const span = halfWheelbase * 2;
+  const slopeSin = dh / Math.hypot(span, dh);
+  const pitch = Math.atan2(dh, span);
+  return {
+    height: (hFront + hRear) * 0.5,
+    pitch,
+    slopeSin,
+  };
+}
 
 export const T_COURSE_LAYOUT = {
   corridorLeftX: -20.4,
@@ -72,8 +162,6 @@ function buildSCurveGeometry(): SCurveGeometry {
     const len = Math.hypot(tx, tz) || 1;
     const ux = tx / len;
     const uz = tz / len;
-    // Facing along (ux, uz): left normal is (uz, -ux), right normal is (-uz, ux)
-    // Wait: check at heading North (0, -1): left should be (-1, 0) = (uz, -ux) = (-1, 0)! Right is (+1, 0) = (-uz, ux)!
     const lx = uz;
     const lz = -ux;
     centerline.push({ x, z });
@@ -90,8 +178,7 @@ function buildSCurveGeometry(): SCurveGeometry {
     pushPoint(startX, straightStartZ + (arc1StartZ - straightStartZ) * t, 0, -1);
   }
 
-  // 2. Arc 1: Turn RIGHT 70 deg (clockwise from above), center at (startX + R, arc1StartZ)
-  // Parametric: x = cx + R cos(a), z = cz + R sin(a), a from 180 deg to 250 deg
+  // 2. Arc 1: Turn RIGHT 70 deg
   const c1x = startX + R;
   const c1z = arc1StartZ;
   const a1Start = 180 * deg;
@@ -102,12 +189,11 @@ function buildSCurveGeometry(): SCurveGeometry {
     pushPoint(c1x + R * Math.cos(a), c1z + R * Math.sin(a), -Math.sin(a), Math.cos(a));
   }
 
-  // 3. Arc 2: Reverse Turn LEFT 140 deg (CCW from above), C1-continuous join!
-  // Join point is at a1End on C1; C2 lies on the line from C1 through join point at distance 2R.
+  // 3. Arc 2: Reverse Turn LEFT 140 deg
   const c2x = c1x + 2 * R * Math.cos(a1End);
   const c2z = c1z + 2 * R * Math.sin(a1End);
-  const a2Start = 70 * deg;   // opposite of 250 deg
-  const a2End = -70 * deg;    // 140 deg sweep decreasing a -> tangent (+sin(a), -cos(a))
+  const a2Start = 70 * deg;
+  const a2End = -70 * deg;
   const seg2 = 22;
   for (let i = 1; i <= seg2; i++) {
     const a = a2Start + ((a2End - a2Start) * i) / seg2;
@@ -117,8 +203,8 @@ function buildSCurveGeometry(): SCurveGeometry {
   // 4. Arc 3: Turn RIGHT 70 deg back to straight North (-Z)
   const c3x = c2x + 2 * R * Math.cos(a2End);
   const c3z = c2z + 2 * R * Math.sin(a2End);
-  const a3Start = 110 * deg;  // opposite of -70 deg
-  const a3End = 180 * deg;    // 70 deg sweep increasing a -> tangent (-sin(a), +cos(a))
+  const a3Start = 110 * deg;
+  const a3End = 180 * deg;
   const seg3 = 12;
   for (let i = 1; i <= seg3; i++) {
     const a = a3Start + ((a3End - a3Start) * i) / seg3;
@@ -164,11 +250,11 @@ export const S_COURSE_GEOMETRY: SCurveGeometry = buildSCurveGeometry();
 function buildCurbSegments(): CurbSegment[] {
   const segments: CurbSegment[] = [];
   const t = T_COURSE_LAYOUT;
+  const c = CENTER_LANE_LAYOUT;
   const curbRadius = 0.14;
 
-  // T-Course curbs (5 continuous boundary walls forming '├')
+  // T-Course curbs (6 continuous boundary walls forming '├')
   segments.push(
-    // Left continuous wall of T-corridor
     {
       id: 't-left-wall',
       course: 't-course',
@@ -178,7 +264,6 @@ function buildCurbSegments(): CurbSegment[] {
       bz: t.corridorEndZ,
       radius: curbRadius,
     },
-    // Right wall south of bay
     {
       id: 't-right-south',
       course: 't-course',
@@ -188,7 +273,6 @@ function buildCurbSegments(): CurbSegment[] {
       bz: t.bayMaxZ,
       radius: curbRadius,
     },
-    // Right wall north of bay
     {
       id: 't-right-north',
       course: 't-course',
@@ -198,7 +282,6 @@ function buildCurbSegments(): CurbSegment[] {
       bz: t.corridorEndZ,
       radius: curbRadius,
     },
-    // Parking bay south curb
     {
       id: 't-bay-south',
       course: 't-course',
@@ -208,7 +291,6 @@ function buildCurbSegments(): CurbSegment[] {
       bz: t.bayMaxZ,
       radius: curbRadius,
     },
-    // Parking bay north curb
     {
       id: 't-bay-north',
       course: 't-course',
@@ -218,7 +300,6 @@ function buildCurbSegments(): CurbSegment[] {
       bz: t.bayMinZ,
       radius: curbRadius,
     },
-    // Parking bay rear curb
     {
       id: 't-bay-back',
       course: 't-course',
@@ -226,6 +307,28 @@ function buildCurbSegments(): CurbSegment[] {
       az: t.bayMaxZ,
       bx: t.bayBackX,
       bz: t.bayMinZ,
+      radius: curbRadius,
+    }
+  );
+
+  // Center lane curbs flanking the Hill Ramp & Signal Approach (mock-exam)
+  segments.push(
+    {
+      id: 'center-left-wall',
+      course: 'center',
+      ax: c.minX,
+      az: 20.5,
+      bx: c.minX,
+      bz: -12.0,
+      radius: curbRadius,
+    },
+    {
+      id: 'center-right-wall',
+      course: 'center',
+      ax: c.maxX,
+      az: 20.5,
+      bx: c.maxX,
+      bz: -12.0,
       radius: curbRadius,
     }
   );
@@ -320,10 +423,59 @@ export const COURSES: Record<CourseId, CourseMetadata> = {
     spawn: { x: -18.0, z: 16.0, yaw: 0 },
     targetDesc: 'T코스 직각주차를 통과한 뒤 북측 연결로를 따라 S코스까지 연속 완주하세요.',
   },
+  'mock-exam': {
+    id: 'mock-exam',
+    title: '실전 모의시험 · 경사로·신호·T+S',
+    shortTitle: '모의시험',
+    subtitle: '출발 좌깜빡이 → 경사로 정차 → 신호 교차로·돌발 → T코스 → S코스 종합 검정',
+    spawn: { x: -1.0, z: 19.8, yaw: 0 },
+    targetDesc: '좌측 방향지시등(Z)을 켜고 출발해 경사로·신호등·돌발·T·S 코스를 모두 통과하세요.',
+  },
 };
 
 export const COURSE_LIST: CourseMetadata[] = [
   COURSES['t-course'],
   COURSES['s-course'],
   COURSES.combined,
+  COURSES['mock-exam'],
 ];
+
+export const COURSE_CHECKPOINTS: CheckpointPreset[] = [
+  {
+    id: 'cp-t-reverse',
+    label: 'T코스 후진 준비',
+    courseId: 't-course',
+    x: -18.0,
+    z: -5.4,
+    yaw: 0,
+    gear: 'R',
+  },
+  {
+    id: 'cp-t-parked',
+    label: 'T코스 출차 연습',
+    courseId: 't-course',
+    x: -12.1,
+    z: 0.0,
+    yaw: Math.PI / 2,
+    gear: 'P',
+  },
+  {
+    id: 'cp-hill-base',
+    label: '경사로 입구',
+    courseId: 'mock-exam',
+    x: -1.0,
+    z: 15.8,
+    yaw: 0,
+    gear: 'D',
+  },
+  {
+    id: 'cp-s-entry',
+    label: 'S코스 입구',
+    courseId: 's-course',
+    x: 16.0,
+    z: 18.0,
+    yaw: 0,
+    gear: 'D',
+  },
+];
+

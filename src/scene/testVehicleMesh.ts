@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { VehicleState } from '../sim/types';
-import { computePredictedArcs, VEHICLE_SPEC } from '../sim/vehiclePhysics';
+import { computePredictedArcs, steeringAngleToTurns, VEHICLE_SPEC } from '../sim/vehiclePhysics';
 import {
   createContactShadowTexture,
   createLicensePlateTexture,
@@ -10,7 +10,14 @@ import {
 export interface TestVehicleRig {
   root: THREE.Group;
   guideGroup: THREE.Group;
-  updateVisuals: (state: VehicleState, elapsedSec: number, showGuides: boolean) => void;
+  updateVisuals: (
+    state: VehicleState,
+    elapsedSec: number,
+    showGuides: boolean,
+    groundHeight?: number,
+    groundPitch?: number,
+    wheelClearances?: [number, number, number, number]
+  ) => void;
   dispose: () => void;
 }
 
@@ -308,7 +315,39 @@ export function createTestVehicleRig(maxAnisotropy: number, castShadow: boolean)
     chassis.add(mirrorGlass);
   }
 
-  // 10. Front Headlights & Front Turn Signals
+  // 9B. Interior Cockpit Dashboard Cowl + Instrument Binnacle + Rotating Steering Wheel
+  const dashCowl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.18, 0.14, 0.34)), darkTrimMat);
+  dashCowl.position.set(0, 0.89, -0.78);
+  chassis.add(dashCowl);
+
+  const binnacle = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32, 0.08, 0.16)), darkTrimMat);
+  binnacle.position.set(-0.34, 0.98, -0.72);
+  chassis.add(binnacle);
+
+  const steeringColumn = new THREE.Group();
+  steeringColumn.position.set(-0.34, 0.97, -0.53);
+  steeringColumn.rotation.x = -0.36;
+  const wheelRimMesh = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.132, 0.015, 10, 24)),
+    darkTrimMat
+  );
+  const wheelHub = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.04, 0.04, 0.028, 12)),
+    darkTrimMat
+  );
+  wheelHub.rotation.x = Math.PI / 2;
+  const wheelSpokeH = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.02, 0.014)), rimMat);
+  const wheelSpokeV = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.022, 0.12, 0.014)), rimMat);
+  wheelSpokeV.position.y = -0.065;
+  const wheelTopMarker = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.024, 0.032, 0.034)),
+    trackMat(new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.35 }))
+  );
+  wheelTopMarker.position.y = 0.132;
+  steeringColumn.add(wheelRimMesh, wheelHub, wheelSpokeH, wheelSpokeV, wheelTopMarker);
+  chassis.add(steeringColumn);
+
+  // 10. Front Headlights, Headlight Ground Beams & Front Turn Signals
   const hlGeo = trackGeo(new THREE.BoxGeometry(0.32, 0.11, 0.08));
   const turnGeo = trackGeo(new THREE.BoxGeometry(0.12, 0.09, 0.08));
   for (const side of [-1, 1]) {
@@ -425,15 +464,82 @@ export function createTestVehicleRig(maxAnisotropy: number, castShadow: boolean)
   rightLine.frustumCulled = false;
   guideGroup.add(leftLine, rightLine);
 
-  const updateVisuals = (state: VehicleState, elapsedSec: number, showGuides: boolean) => {
-    root.position.set(state.x, 0, state.z);
-    root.rotation.y = state.yaw;
+  // 14. Ground-Projected Headlight Light Pools (toggled via L key — hugs asphalt cleanly without windshield glare)
+  const beamMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfff3c4,
+      transparent: true,
+      opacity: 0.26,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+    })
+  );
+  const beamShape = new THREE.Shape();
+  beamShape.moveTo(-0.22, 0);
+  beamShape.lineTo(0.22, 0);
+  beamShape.lineTo(1.25, 6.4);
+  beamShape.lineTo(-1.25, 6.4);
+  beamShape.closePath();
+  const beamGeo = trackGeo(new THREE.ShapeGeometry(beamShape));
+  beamGeo.rotateX(-Math.PI / 2);
+  const leftBeam = new THREE.Mesh(beamGeo, beamMat);
+  leftBeam.position.set(-0.62, 0.04, -2.28);
+  const rightBeam = new THREE.Mesh(beamGeo, beamMat);
+  rightBeam.position.set(0.62, 0.04, -2.28);
+  const beamGroup = new THREE.Group();
+  beamGroup.add(leftBeam, rightBeam);
+  beamGroup.visible = false;
+  root.add(beamGroup);
 
-    // Subtle body pitch/roll suspension feedback
+  // 15. 4-Wheel Ground Proximity Halos (FL, FR, RL, RR — illuminates amber/red near curbs!)
+  const wheelHaloGeo = trackGeo(new THREE.RingGeometry(0.24, 0.34, 18));
+  wheelHaloGeo.rotateX(-Math.PI / 2);
+  const wheelHaloMats: THREE.MeshBasicMaterial[] = [];
+  const wheelHaloMeshes: THREE.Mesh[] = [];
+  const wheelCoords: [number, number][] = [
+    [-hw, VEHICLE_SPEC.frontAxleZ],
+    [hw, VEHICLE_SPEC.frontAxleZ],
+    [-hw, VEHICLE_SPEC.rearAxleZ],
+    [hw, VEHICLE_SPEC.rearAxleZ],
+  ];
+  for (const [wx, wz] of wheelCoords) {
+    const hMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xf59e0b,
+        transparent: true,
+        opacity: 0.0,
+        depthWrite: false,
+      })
+    );
+    const hMesh = new THREE.Mesh(wheelHaloGeo, hMat);
+    hMesh.position.set(wx, 0.036, wz);
+    hMesh.visible = false;
+    root.add(hMesh);
+    wheelHaloMats.push(hMat);
+    wheelHaloMeshes.push(hMesh);
+  }
+
+  root.rotation.order = 'YXZ';
+
+  const updateVisuals = (
+    state: VehicleState,
+    elapsedSec: number,
+    showGuides: boolean,
+    groundHeight = 0,
+    groundPitch = 0,
+    wheelClearances?: [number, number, number, number]
+  ) => {
+    root.position.set(state.x, groundHeight, state.z);
+    root.rotation.y = state.yaw;
+    root.rotation.x = groundPitch;
+
+    // Subtle body pitch/roll suspension feedback + cockpit steering wheel sync
     const pitch = state.isBraking ? -0.014 * Math.sign(state.speed || 1) : 0;
     const roll = -state.steerAngle * Math.min(1, Math.abs(state.speed) / 5) * 0.04;
     chassis.rotation.x += (pitch - chassis.rotation.x) * 0.18;
     chassis.rotation.z += (roll - chassis.rotation.z) * 0.18;
+    steeringColumn.rotation.z = THREE.MathUtils.degToRad(steeringAngleToTurns(state.steerAngle).degrees);
 
     // Steerable front wheels + spinning axles
     frontLeftPivot.rotation.y = state.steerAngle;
@@ -443,7 +549,9 @@ export function createTestVehicleRig(maxAnisotropy: number, castShadow: boolean)
     rearLeftWheel.rotation.x = -state.wheelSpin;
     rearRightWheel.rotation.x = -state.wheelSpin;
 
-    // Functional brake, reverse, and turn signals
+    // Functional headlights, brake, reverse, and turn signals
+    headlightMat.emissiveIntensity = state.headlights ? 2.4 : 0.75;
+    beamGroup.visible = state.headlights;
     brakeLightMat.emissiveIntensity = state.isBraking || state.handbrake ? 2.4 : 0.25;
     reverseLightMat.emissiveIntensity = state.gear === 'R' ? 2.1 : 0.0;
 
@@ -453,6 +561,17 @@ export function createTestVehicleRig(maxAnisotropy: number, castShadow: boolean)
     leftTurnMat.emissiveIntensity = leftActive ? 2.4 : 0.0;
     rightTurnMat.emissiveIntensity = rightActive ? 2.4 : 0.0;
 
+    // 4-Wheel Proximity Ground Halos
+    for (let i = 0; i < 4; i++) {
+      const dist = wheelClearances ? wheelClearances[i] : 9;
+      const showHalo = showGuides && dist < 0.48;
+      wheelHaloMeshes[i].visible = showHalo;
+      if (showHalo) {
+        wheelHaloMats[i].color.setHex(dist < 0.18 ? 0xef4444 : 0xf59e0b);
+        wheelHaloMats[i].opacity = dist < 0.18 ? 0.9 : 0.65;
+      }
+    }
+
     // Predicted tire path arcs
     guideGroup.visible = showGuides && state.gear !== 'P';
     if (guideGroup.visible) {
@@ -460,11 +579,11 @@ export function createTestVehicleRig(maxAnisotropy: number, castShadow: boolean)
       guideLineMat.color.setHex(state.gear === 'R' ? 0xf59e0b : 0x38bdf8);
       for (let i = 0; i <= arcSteps; i++) {
         leftPosArr[i * 3] = arcs.left[i].x;
-        leftPosArr[i * 3 + 1] = 0.045;
+        leftPosArr[i * 3 + 1] = groundHeight + 0.045;
         leftPosArr[i * 3 + 2] = arcs.left[i].z;
 
         rightPosArr[i * 3] = arcs.right[i].x;
-        rightPosArr[i * 3 + 1] = 0.045;
+        rightPosArr[i * 3 + 1] = groundHeight + 0.045;
         rightPosArr[i * 3 + 2] = arcs.right[i].z;
       }
       leftLineGeo.attributes.position.needsUpdate = true;

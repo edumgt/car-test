@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import {
+  CENTER_LANE_LAYOUT,
   CURB_SEGMENTS,
+  getGroundHeightAt,
   GUIDE_MARKERS,
   S_COURSE_GEOMETRY,
   T_COURSE_LAYOUT,
 } from '../sim/courseData';
-import type { CourseId } from '../sim/types';
+import type { CourseId, TrafficSignalColor } from '../sim/types';
 import {
   createAsphaltTextures,
   createConfirmPadTexture,
@@ -19,6 +21,9 @@ export interface PracticeGroundWorld {
   root: THREE.Group;
   flashCurb: (segmentId: string) => void;
   setParkingConfirmed: (confirmed: boolean) => void;
+  setHillConfirmed: (confirmed: boolean) => void;
+  setTrafficSignalColor: (color: TrafficSignalColor) => void;
+  setHazardBeacon: (active: boolean) => void;
   setGuidesVisible: (visible: boolean) => void;
   setActiveCourseHighlight: (courseId: CourseId) => void;
   updateEffects: (dt: number) => void;
@@ -249,6 +254,134 @@ export function buildPracticeGroundWorld(
   const sLast = S_COURSE_GEOMETRY.centerline[S_COURSE_GEOMETRY.centerline.length - 1];
   addPavementText('S 종료', sLast.x, sLast.z + 3.4, 3.4, 1.7, 0, '#86efac');
   addPavementText('연결로 · 20km/h 이하', -1.0, -22.5, 9.5, 2.4, 0, '#fde047');
+  addPavementText('기능 출발 ↑', CENTER_LANE_LAYOUT.centerX, 18.2, 4.0, 1.8, 0, '#f8fafc');
+
+  // 3B. Central 3D Hill Ramp (경사로), Hill Stop Zone, and Signal Intersection
+  const cl = CENTER_LANE_LAYOUT;
+  addStripe(cl.centerX, 19.6, 4.5, 0.36, whitePaintMat); // Start line
+  addStripe(cl.centerX, cl.signalStopZ, 4.5, 0.36, whitePaintMat); // Intersection stop bar
+  // Crosswalk zebra stripes beyond signal stop bar
+  for (let cx = cl.minX + 0.55; cx <= cl.maxX - 0.55; cx += 0.85) {
+    addStripe(cx, cl.signalStopZ - 1.35, 0.42, 1.8, whitePaintMat);
+  }
+
+  // Smooth multi-segment 3D ramp surface + solid concrete ramp side skirts
+  const rampSegs = 28;
+  const rampSpan = cl.rampStartZ - cl.rampEndZ;
+  const rampWidth = cl.maxX - cl.minX;
+  const rampPos: number[] = [];
+  const rampUvs: number[] = [];
+  const rampIdx: number[] = [];
+  for (let i = 0; i <= rampSegs; i++) {
+    const z = cl.rampStartZ - (rampSpan * i) / rampSegs;
+    const y = getGroundHeightAt(cl.centerX, z) + 0.015;
+    rampPos.push(cl.minX, y, z, cl.maxX, y, z);
+    rampUvs.push(0, i / rampSegs, 1, i / rampSegs);
+    if (i < rampSegs) {
+      const r0 = i * 2;
+      const r1 = (i + 1) * 2;
+      rampIdx.push(r0, r1, r0 + 1, r0 + 1, r1, r1 + 1);
+    }
+  }
+  const rampGeo = trackGeo(new THREE.BufferGeometry());
+  rampGeo.setAttribute('position', new THREE.Float32BufferAttribute(rampPos, 3));
+  rampGeo.setAttribute('uv', new THREE.Float32BufferAttribute(rampUvs, 2));
+  rampGeo.setIndex(rampIdx);
+  rampGeo.computeVertexNormals();
+  const rampRoadMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: asphaltTextures.map,
+      bumpMap: asphaltTextures.bumpMap,
+      bumpScale: 0.03,
+      roughness: 0.82,
+      metalness: 0.04,
+    })
+  );
+  const rampRoad = new THREE.Mesh(rampGeo, rampRoadMat);
+  rampRoad.receiveShadow = true;
+  root.add(rampRoad);
+
+  // Solid concrete side walls beneath ramp so there are zero gaps under the incline
+  const buildSideSkirt = (sideX: number) => {
+    const sp: number[] = [];
+    const si: number[] = [];
+    for (let i = 0; i <= rampSegs; i++) {
+      const z = cl.rampStartZ - (rampSpan * i) / rampSegs;
+      const y = getGroundHeightAt(cl.centerX, z) + 0.015;
+      sp.push(sideX, 0, z, sideX, y, z);
+      if (i < rampSegs) {
+        const b = i * 2;
+        si.push(b, b + 2, b + 1, b + 1, b + 2, b + 3);
+      }
+    }
+    const sg = trackGeo(new THREE.BufferGeometry());
+    sg.setAttribute('position', new THREE.Float32BufferAttribute(sp, 3));
+    sg.setIndex(si);
+    sg.computeVertexNormals();
+    const skirtMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.88, side: THREE.DoubleSide })
+    );
+    const sm = new THREE.Mesh(sg, skirtMat);
+    sm.castShadow = castShadow;
+    sm.receiveShadow = true;
+    root.add(sm);
+  };
+  buildSideSkirt(cl.minX + 0.02);
+  buildSideSkirt(cl.maxX - 0.02);
+
+  // Yellow Hill Stop Zone overlay tilted along the incline (amber -> emerald on confirm)
+  const hillStopMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.28,
+      transparent: true,
+      opacity: 0.62,
+      roughness: 0.55,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    })
+  );
+  const hz1 = cl.hillStopZone.maxZ;
+  const hz0 = cl.hillStopZone.minZ;
+  const hy1 = getGroundHeightAt(cl.centerX, hz1) + 0.032;
+  const hy0 = getGroundHeightAt(cl.centerX, hz0) + 0.032;
+  const hillZoneGeo = trackGeo(new THREE.BufferGeometry());
+  hillZoneGeo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(
+      [
+        cl.hillStopZone.minX, hy1, hz1,
+        cl.hillStopZone.maxX, hy1, hz1,
+        cl.hillStopZone.minX, hy0, hz0,
+        cl.hillStopZone.maxX, hy0, hz0,
+      ],
+      3
+    )
+  );
+  hillZoneGeo.setIndex([0, 2, 1, 1, 2, 3]);
+  hillZoneGeo.computeVertexNormals();
+  const hillStopMesh = new THREE.Mesh(hillZoneGeo, hillStopMat);
+  root.add(hillStopMesh);
+
+  // Center ramp lane dashed line following slope height
+  for (let i = 0; i < rampSegs; i += 2) {
+    const za = cl.rampStartZ - (rampSpan * i) / rampSegs;
+    const zb = cl.rampStartZ - (rampSpan * (i + 1)) / rampSegs;
+    const zm = (za + zb) * 0.5;
+    const ya = getGroundHeightAt(cl.centerX, za);
+    const yb = getGroundHeightAt(cl.centerX, zb);
+    const dz = za - zb;
+    const dy = yb - ya;
+    const dashLen = Math.hypot(dz, dy);
+    const dashMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.16, dashLen)), yellowPaintMat);
+    dashMesh.position.set(cl.centerX, (ya + yb) * 0.5 + 0.032, zm);
+    dashMesh.rotation.order = 'YXZ';
+    dashMesh.rotation.x = -Math.PI / 2 + Math.atan2(dy, dz);
+    root.add(dashMesh);
+  }
 
   // 4. S-Course Centerline Dashes, Start/Finish Stop Lines & Lane Surface Tint
   const sPts = S_COURSE_GEOMETRY.centerline;
@@ -301,6 +434,33 @@ export function buildPracticeGroundWorld(
     curbFlashMap.set(seg.id, { mat, timer: 0 });
 
     const segExtend = seg.course === 's-course' ? 0.12 : 0.04;
+    if (seg.course === 'center') {
+      // Slice center lane curbs along the 3D hill ramp elevation
+      const slices = 38;
+      const sliceLen = len / slices;
+      for (let i = 0; i < slices; i++) {
+        const t0 = i / slices;
+        const t1 = (i + 1) / slices;
+        const z0 = seg.az + dz * t0;
+        const z1 = seg.az + dz * t1;
+        const x0 = seg.ax + dx * t0;
+        const x1 = seg.ax + dx * t1;
+        const y0 = getGroundHeightAt(cl.centerX, z0);
+        const y1 = getGroundHeightAt(cl.centerX, z1);
+        const ym = (y0 + y1) * 0.5;
+        const segSlope = Math.atan2(y1 - y0, z0 - z1);
+        const subCurb = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(sliceLen + 0.08, 0.17, 0.24)), mat);
+        subCurb.position.set((x0 + x1) * 0.5, ym + 0.085, (z0 + z1) * 0.5);
+        subCurb.rotation.order = 'YXZ';
+        subCurb.rotation.y = -Math.atan2(dz, dx);
+        subCurb.rotation.z = segSlope;
+        subCurb.castShadow = castShadow;
+        subCurb.receiveShadow = true;
+        root.add(subCurb);
+      }
+      continue;
+    }
+
     const curbGeo = trackGeo(new THREE.BoxGeometry(len + segExtend, 0.17, 0.24));
     const curbMesh = new THREE.Mesh(curbGeo, mat);
     curbMesh.position.set((seg.ax + seg.bx) * 0.5, 0.085, (seg.az + seg.bz) * 0.5);
@@ -355,7 +515,7 @@ export function buildPracticeGroundWorld(
     root.add(cone);
   }
 
-  // 7. Overhead Course Sign Gantries (T코스 & S코스) — crossbeam above board so text is 100% clear
+  // 7. Overhead Course Sign Gantries (T코스 & S코스 & 중앙 교차로 신호·돌발 갠트리)
   const buildGantry = (x: number, z: number, span: number, title: string, subtitle: string, accent: string) => {
     const g = new THREE.Group();
     g.position.set(x, 0, z);
@@ -389,10 +549,51 @@ export function buildPracticeGroundWorld(
 
     g.add(postL, postR, beam, hangerL, hangerR, board);
     root.add(g);
+    return g;
   };
 
   buildGantry(-18.0, 12.0, 5.8, 'T코스 · 직각주차', '제한시간 2분 · 확인선 정지', '#f59e0b');
   buildGantry(16.0, 14.5, 5.2, 'S코스 · 굴절곡선', '검지선 접촉 주의 · 20km/h 이하', '#38bdf8');
+  const centerGantry = buildGantry(
+    cl.centerX,
+    cl.signalCrossZ,
+    5.8,
+    '교차로 · 경사로 구간',
+    '정지선 준수 · 돌발 시 비상등(E)',
+    '#10b981'
+  );
+
+  // 3-Aspect Korean Traffic Light + Hazard Beacon mounted on Center Gantry
+  const sigBox = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.7, 0.56, 0.24)),
+    trackMat(new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.55, metalness: 0.25 }))
+  );
+  sigBox.position.set(0, 5.42, 0.08);
+  centerGantry.add(sigBox);
+
+  const redBulbMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x7f1d1d, emissive: 0xef4444, emissiveIntensity: 0.1, roughness: 0.2 })
+  );
+  const yellowBulbMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x78350f, emissive: 0xf59e0b, emissiveIntensity: 0.1, roughness: 0.2 })
+  );
+  const greenBulbMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x064e3b, emissive: 0x10b981, emissiveIntensity: 1.9, roughness: 0.2 })
+  );
+  const hazardBeaconMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x450a0a, emissive: 0xff1e28, emissiveIntensity: 0.0, roughness: 0.2 })
+  );
+
+  const bulbGeo = trackGeo(new THREE.SphereGeometry(0.16, 12, 12));
+  const redBulb = new THREE.Mesh(bulbGeo, redBulbMat);
+  redBulb.position.set(-0.48, 5.42, 0.2);
+  const yellowBulb = new THREE.Mesh(bulbGeo, yellowBulbMat);
+  yellowBulb.position.set(0.0, 5.42, 0.2);
+  const greenBulb = new THREE.Mesh(bulbGeo, greenBulbMat);
+  greenBulb.position.set(0.48, 5.42, 0.2);
+  const hazardBeacon = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.22, 12, 12)), hazardBeaconMat);
+  hazardBeacon.position.set(2.35, 5.38, 0.1);
+  centerGantry.add(redBulb, yellowBulb, greenBulb, hazardBeacon);
 
   // 8. Landmark Architecture: Korean Driving Test Center Control Tower & Management Building (North-Center)
   const buildControlTower = () => {
@@ -475,10 +676,10 @@ export function buildPracticeGroundWorld(
   };
   buildControlTower();
 
-  // 9. Student Waiting Shelter Pavilion (South-Center)
+  // 9. Student Waiting Shelter Pavilion (South-West spectator area, clear of all course chase cameras)
   const buildWaitingPavilion = () => {
     const pav = new THREE.Group();
-    pav.position.set(-1.5, 0, 27.5);
+    pav.position.set(-30.0, 0, 28.0);
     const roof = new THREE.Mesh(
       trackGeo(new THREE.BoxGeometry(10.5, 0.22, 4.2)),
       trackMat(new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.45, metalness: 0.35 }))
@@ -620,12 +821,39 @@ export function buildPracticeGroundWorld(
     }
   };
 
+  let hazardActiveFlag = false;
+  let hazardPulseClock = 0;
+
+  const setHillConfirmed = (confirmed: boolean) => {
+    if (confirmed) {
+      hillStopMat.color.setHex(0x10b981);
+      hillStopMat.emissive.setHex(0x10b981);
+      hillStopMat.emissiveIntensity = 0.55;
+    } else {
+      hillStopMat.color.setHex(0xf59e0b);
+      hillStopMat.emissive.setHex(0xf59e0b);
+      hillStopMat.emissiveIntensity = 0.28;
+    }
+  };
+
+  const setTrafficSignalColor = (color: TrafficSignalColor) => {
+    redBulbMat.emissiveIntensity = color === 'red' ? 2.2 : 0.08;
+    yellowBulbMat.emissiveIntensity = color === 'yellow' ? 2.1 : 0.08;
+    greenBulbMat.emissiveIntensity = color === 'green' ? 2.0 : 0.08;
+  };
+
+  const setHazardBeacon = (active: boolean) => {
+    hazardActiveFlag = active;
+    if (!active) {
+      hazardBeaconMat.emissiveIntensity = 0.0;
+    }
+  };
+
   const setGuidesVisible = (visible: boolean) => {
     guideGroup.visible = visible;
   };
 
   const setActiveCourseHighlight = (_courseId: CourseId) => {
-    // Both courses remain physically visible in the real practice yard; reset curb flashes on switch
     curbFlashMap.forEach((entry) => {
       entry.timer = 0;
       entry.mat.emissiveIntensity = 0;
@@ -639,6 +867,10 @@ export function buildPracticeGroundWorld(
         entry.mat.emissiveIntensity = entry.timer > 0 ? 0.6 + Math.sin(entry.timer * 18) * 0.6 + 0.6 : 0;
       }
     });
+    if (hazardActiveFlag) {
+      hazardPulseClock += dt;
+      hazardBeaconMat.emissiveIntensity = Math.sin(hazardPulseClock * 16) > 0 ? 2.8 : 0.2;
+    }
   };
 
   const dispose = () => {
@@ -651,6 +883,9 @@ export function buildPracticeGroundWorld(
     root,
     flashCurb,
     setParkingConfirmed,
+    setHillConfirmed,
+    setTrafficSignalColor,
+    setHazardBeacon,
     setGuidesVisible,
     setActiveCourseHighlight,
     updateEffects,

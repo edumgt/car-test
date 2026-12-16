@@ -36,6 +36,7 @@ export function createInitialVehicleState(x: number, z: number, yaw: number): Ve
     gear: 'D',
     handbrake: false,
     turnSignal: 'none',
+    headlights: false,
     isBraking: false,
     autoReverseHoldTime: 0,
   };
@@ -63,6 +64,10 @@ export function toggleVehicleTurnSignal(state: VehicleState, signal: TurnSignal)
   state.turnSignal = state.turnSignal === signal ? 'none' : signal;
 }
 
+export function toggleVehicleHeadlights(state: VehicleState): void {
+  state.headlights = !state.headlights;
+}
+
 export function steeringAngleToTurns(steerAngle: number): { turns: number; degrees: number } {
   const ratio = steerAngle / VEHICLE_SPEC.maxSteerAngle;
   const clamped = Math.max(-1, Math.min(1, ratio));
@@ -77,11 +82,13 @@ export function steeringAngleToTurns(steerAngle: number): { turns: number; degre
  * Convention: local forward is -Z, local right is +X.
  * World forward = (-sin(yaw), -cos(yaw)).
  * Positive steerAngle turns wheels LEFT (+yaw when moving forward).
+ * @param slopeSin longitudinal grade sine (+ = uphill ahead)
  */
 export function stepVehiclePhysics(
   state: VehicleState,
   input: VehicleInput,
-  rawDt: number
+  rawDt: number,
+  slopeSin = 0
 ): void {
   const dt = Math.min(Math.max(rawDt, 0), 0.05);
   if (dt <= 0) return;
@@ -156,7 +163,8 @@ export function stepVehiclePhysics(
         );
       }
     } else {
-      const decel = VEHICLE_SPEC.coastDecel * dt;
+      const drag = Math.abs(slopeSin) > 0.04 ? 0.35 : VEHICLE_SPEC.coastDecel;
+      const decel = drag * dt;
       if (Math.abs(state.speed) <= decel) {
         state.speed = 0;
       } else {
@@ -164,23 +172,6 @@ export function stepVehiclePhysics(
       }
     }
   } else if (state.gear === 'R') {
-    // In R gear, BOTH S/Down (intuitive keyboard reverse) AND W/Up (real pedal in R)
-    // Wait: if user uses S/Down to reverse in R, what brakes? W/Up brakes when moving backward,
-    // OR let's make W/Up = gas in R AND S/Down = reverse throttle in R? No, then how to brake in R?
-    // Cleanest, most universally intuitive rule:
-    // - In R: pressing S/Down accelerates in reverse; pressing W/Up brakes (and if stopped for 0.30s shifts back to D)!
-    // - Wait: what if someone shifts to R and presses W? If stopped in R and pressing W for 0.25s, shifting to D is super natural for WASD gamers,
-    //   OR wait: in real cars you press gas (W) in R. Let's check: in Korean driving games (3D운전교실 / 운전면허 시뮬레이터),
-    //   if you have explicit P/R/D gears, pressing W (가속) moves in the selected gear direction, and S (브레이크) ALWAYS brakes!
-    //   Wait — what if a casual keyboard user just presses S to reverse without clicking R?
-    //   Look how nicely both work together:
-    //   - When gear === 'R':
-    //     - If pressing `brake` (S/Down) AND `speed <= 0`: move in reverse (so holding S in D auto-shifts to R and keeps reversing smoothly!).
-    //     - If pressing `throttle` (W/Up): if moving backward (`speed < -0.05`), brake to stop; once stopped (`>= 0.25s`), auto-shift to D and go forward!
-    //   Let's verify:
-    //     - W/↑ = Always forward (auto-shifts R→D if stopped, accelerates forward in D)
-    //     - S/↓ = Brake when moving forward; once stopped, auto-shifts D→R and reverses smoothly!
-    //     - Explicit R / D / P buttons & keys ALSO work immediately for authentic gear-shift practice (e.g., shifting to P in T-bay, or shifting to R before reversing)!
     if (input.throttle && !input.brake) {
       if (state.speed < -0.05) {
         state.isBraking = true;
@@ -209,10 +200,22 @@ export function stepVehiclePhysics(
       if (Math.abs(state.speed) <= decel) state.speed = 0;
       else state.speed -= Math.sign(state.speed) * decel;
     } else {
-      const decel = VEHICLE_SPEC.coastDecel * dt;
+      const drag = Math.abs(slopeSin) > 0.04 ? 0.35 : VEHICLE_SPEC.coastDecel;
+      const decel = drag * dt;
       if (Math.abs(state.speed) <= decel) state.speed = 0;
       else state.speed -= Math.sign(state.speed) * decel;
     }
+  }
+
+  // 3.5 Longitudinal gravity component on 3D Hill Ramp (pulls backward when uphill & unbraked)
+  if (
+    Math.abs(slopeSin) > 0.01 &&
+    state.gear !== 'P' &&
+    !state.handbrake &&
+    !input.brake
+  ) {
+    state.speed -= 7.2 * slopeSin * dt;
+    state.speed = Math.max(-VEHICLE_SPEC.maxReverseSpeed, Math.min(VEHICLE_SPEC.maxForwardSpeed, state.speed));
   }
 
   // 4. Ackermann bicycle kinematics integration (mid-point / RK2 for crisp low-speed turning)

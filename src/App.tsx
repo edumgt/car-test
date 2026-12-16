@@ -5,12 +5,19 @@ import { PauseModal, ResultModal } from './components/StatusModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { DrivingViewport, type SimControllerHandle } from './scene/DrivingViewport';
 import { COURSES } from './sim/courseData';
+import {
+  loadPracticeRecords,
+  type PracticeRecordsStore,
+  recordRunResult,
+} from './sim/practiceRecords';
 import type {
   CameraMode,
+  CheckpointPreset,
   CourseId,
   GameState,
   Gear,
   HudSnapshot,
+  PracticeMode,
   ReplayCameraMode,
   ReplayHudSnapshot,
   ReplaySpeed,
@@ -18,36 +25,48 @@ import type {
   VehicleInput,
 } from './sim/types';
 
-function readInitialQueryParams(): { autostart: boolean; course: CourseId } {
+function readInitialQueryParams(): { autostart: boolean; course: CourseId; mode: PracticeMode } {
   const params = new URLSearchParams(window.location.search);
   const autostart = params.get('autostart') === '1';
   const rawCourse = params.get('course');
   const course: CourseId =
-    rawCourse === 's-course' || rawCourse === 'combined' || rawCourse === 't-course'
+    rawCourse === 's-course' ||
+    rawCourse === 'combined' ||
+    rawCourse === 'mock-exam' ||
+    rawCourse === 't-course'
       ? rawCourse
       : 't-course';
-  return { autostart, course };
+  const mode: PracticeMode = params.get('mode') === 'exam' ? 'exam' : 'practice';
+  return { autostart, course, mode };
 }
 
-function createPlaceholderHud(courseId: CourseId): HudSnapshot {
+function createPlaceholderHud(courseId: CourseId, mode: PracticeMode): HudSnapshot {
   const spawn = COURSES[courseId].spawn;
   return {
     speedKmh: 0,
     gear: 'D',
     handbrake: false,
     turnSignal: 'none',
+    headlights: false,
     steerTurns: 0,
     steerDegrees: 0,
     score: 100,
+    mode,
     elapsedSec: 0,
     tCourseTimerSec: 0,
     tPhase: 'approach',
     tConfirmed: false,
     parkHoldRatio: 0,
+    hillHoldRatio: 0,
+    hillConfirmed: false,
+    signalColor: 'green',
+    hazardActive: false,
+    hazardRemainingSec: 0,
     curbHits: 0,
     objectiveText: COURSES[courseId].targetDesc,
+    coachTip: null,
     stepIndex: 1,
-    stepTotal: courseId === 's-course' ? 2 : courseId === 't-course' ? 4 : 3,
+    stepTotal: courseId === 's-course' ? 2 : courseId === 't-course' ? 4 : courseId === 'mock-exam' ? 5 : 3,
     toastMessage: null,
     toastTone: 'info',
     vehicleX: spawn.x,
@@ -59,6 +78,7 @@ function createPlaceholderHud(courseId: CourseId): HudSnapshot {
     failReason: null,
     deductions: [],
     nearestCurbDist: 5,
+    wheelClearances: [9.9, 9.9, 9.9, 9.9],
     replayRecordedSec: 0,
   };
 }
@@ -80,12 +100,20 @@ export const App: React.FC = () => {
     initParams.current.autostart ? 'playing' : 'title'
   );
   const [courseId, setCourseId] = useState<CourseId>(initParams.current.course);
+  const [practiceMode, setPracticeMode] = useState<PracticeMode>(initParams.current.mode);
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
   const [replayCameraMode, setReplayCameraMode] = useState<ReplayCameraMode>('chase');
-  const [showGuides, setShowGuides] = useState<boolean>(true);
+  const [showGuides, setShowGuides] = useState<boolean>(initParams.current.mode === 'practice');
   const [muted, setMuted] = useState<boolean>(false);
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(false);
-  const [hud, setHud] = useState<HudSnapshot>(() => createPlaceholderHud(initParams.current.course));
+  const [records, setRecords] = useState<PracticeRecordsStore>(() => loadPracticeRecords());
+  const [lastBestMeta, setLastBestMeta] = useState<{
+    isNewBestScore: boolean;
+    isNewBestTime: boolean;
+  }>({ isNewBestScore: false, isNewBestTime: false });
+  const [hud, setHud] = useState<HudSnapshot>(() =>
+    createPlaceholderHud(initParams.current.course, initParams.current.mode)
+  );
   const [resultSnapshot, setResultSnapshot] = useState<HudSnapshot | null>(null);
   const [replayHud, setReplayHud] = useState<ReplayHudSnapshot | null>(null);
   const replayReturnStateRef = useRef<'playing' | 'paused' | 'gameover'>('playing');
@@ -96,8 +124,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     document.body.dataset.state = gameState;
     document.body.dataset.course = courseId;
+    document.body.dataset.mode = practiceMode;
     document.body.dataset.camera = gameState === 'replay' ? replayCameraMode : cameraMode;
-  }, [gameState, courseId, cameraMode, replayCameraMode]);
+  }, [gameState, courseId, practiceMode, cameraMode, replayCameraMode]);
 
   const handleStart = useCallback(() => {
     document.body.dataset.state = 'playing';
@@ -105,30 +134,60 @@ export const App: React.FC = () => {
       document.activeElement.blur();
     }
     simRef.current?.unlockAudio();
-    simRef.current?.resetCourse(courseId);
+    simRef.current?.resetCourse(courseId, practiceMode);
     setResultSnapshot(null);
     setGameState('playing');
-  }, [courseId]);
+  }, [courseId, practiceMode]);
 
-  const handleSelectCourseTitle = useCallback((nextId: CourseId) => {
-    setCourseId(nextId);
-    simRef.current?.resetCourse(nextId);
-  }, []);
+  const handleSelectCourseTitle = useCallback(
+    (nextId: CourseId) => {
+      setCourseId(nextId);
+      simRef.current?.resetCourse(nextId, practiceMode);
+    },
+    [practiceMode]
+  );
 
-  const handleSelectCoursePlaying = useCallback((nextId: CourseId) => {
-    setCourseId(nextId);
-    setResultSnapshot(null);
-    simRef.current?.resetCourse(nextId);
-    setGameState('playing');
-  }, []);
+  const handleSelectModeTitle = useCallback(
+    (nextMode: PracticeMode) => {
+      setPracticeMode(nextMode);
+      setShowGuides(nextMode === 'practice');
+      simRef.current?.resetCourse(courseId, nextMode);
+    },
+    [courseId]
+  );
+
+  const handleSelectCoursePlaying = useCallback(
+    (nextId: CourseId) => {
+      setCourseId(nextId);
+      setResultSnapshot(null);
+      simRef.current?.resetCourse(nextId, practiceMode);
+      setGameState('playing');
+    },
+    [practiceMode]
+  );
 
   const handleResetCourse = useCallback(() => {
     setResultSnapshot(null);
-    simRef.current?.resetCourse(courseId);
+    simRef.current?.resetCourse(courseId, practiceMode);
     setGameState('playing');
-  }, [courseId]);
+  }, [courseId, practiceMode]);
+
+  const handleJumpCheckpoint = useCallback((cp: CheckpointPreset) => {
+    setCourseId(cp.courseId);
+    setResultSnapshot(null);
+    simRef.current?.jumpToCheckpoint(cp);
+    setGameState('playing');
+  }, []);
 
   const handleCourseFinished = useCallback((finalSnap: HudSnapshot) => {
+    setRecords((prev) => {
+      const res = recordRunResult(prev, finalSnap);
+      setLastBestMeta({
+        isNewBestScore: res.isNewBestScore,
+        isNewBestTime: res.isNewBestTime,
+      });
+      return res.updated;
+    });
     setResultSnapshot(finalSnap);
     setGameState('gameover');
   }, []);
@@ -140,6 +199,8 @@ export const App: React.FC = () => {
   const handleSetGear = useCallback((g: Gear) => simRef.current?.setGear(g), []);
   const handleToggleHandbrake = useCallback(() => simRef.current?.toggleHandbrake(), []);
   const handleToggleTurnSignal = useCallback((s: TurnSignal) => simRef.current?.toggleTurnSignal(s), []);
+  const handleToggleHeadlights = useCallback(() => simRef.current?.toggleHeadlights(), []);
+  const handleTriggerHazard = useCallback(() => simRef.current?.triggerHazardDrill(), []);
   const handleCenterSteering = useCallback(() => simRef.current?.centerSteering(), []);
   const handleTouchControl = useCallback((k: keyof VehicleInput, pressed: boolean) => {
     simRef.current?.setTouchControl(k, pressed);
@@ -244,6 +305,7 @@ export const App: React.FC = () => {
       <DrivingViewport
         gameState={gameState}
         courseId={courseId}
+        practiceMode={practiceMode}
         cameraMode={cameraMode}
         replayCameraMode={replayCameraMode}
         showGuides={showGuides}
@@ -258,7 +320,10 @@ export const App: React.FC = () => {
       {gameState === 'title' && (
         <TitleOverlay
           selectedCourse={courseId}
+          practiceMode={practiceMode}
+          records={records}
           onSelectCourse={handleSelectCourseTitle}
+          onSelectMode={handleSelectModeTitle}
           onStart={handleStart}
         />
       )}
@@ -274,9 +339,12 @@ export const App: React.FC = () => {
           onToggleDock={() => setDockCollapsed((v) => !v)}
           onSelectCourse={handleSelectCoursePlaying}
           onResetCourse={handleResetCourse}
+          onJumpCheckpoint={handleJumpCheckpoint}
           onSetGear={handleSetGear}
           onToggleHandbrake={handleToggleHandbrake}
           onToggleTurnSignal={handleToggleTurnSignal}
+          onToggleHeadlights={handleToggleHeadlights}
+          onTriggerHazard={handleTriggerHazard}
           onCenterSteering={handleCenterSteering}
           onSetCameraMode={setCameraMode}
           onToggleGuides={() => setShowGuides((v) => !v)}
@@ -320,6 +388,9 @@ export const App: React.FC = () => {
         <ResultModal
           snapshot={resultSnapshot}
           canReplay={resultSnapshot.replayRecordedSec >= 0.3}
+          isNewBestScore={lastBestMeta.isNewBestScore}
+          isNewBestTime={lastBestMeta.isNewBestTime}
+          bestRecord={records.byCourse[resultSnapshot.courseId]}
           onWatchReplay={() => handleOpenReplay('gameover')}
           onRetry={handleResetCourse}
           onNextCourse={handleSelectCoursePlaying}

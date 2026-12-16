@@ -1,5 +1,7 @@
 import React from 'react';
 import { COURSES } from '../sim/courseData';
+import { buildCoachFeedback } from '../sim/courseEvaluator';
+import type { CourseRecordStats } from '../sim/practiceRecords';
 import type { CourseId, HudSnapshot } from '../sim/types';
 
 interface PauseModalProps {
@@ -32,7 +34,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
           일시정지
         </h2>
         <p className="mt-2 text-xs leading-relaxed text-slate-400">
-          WASD / 방향키 주행 · R/D/P 기어 변속 · Space 주차브레이크 · V 시점 전환 · G 공식 가이드
+          WASD / 방향키 주행 · R/D/P 기어 · Space 주차브레이크 · Z/X 깜빡이 · E 비상등 · L 전조등 · V 시점 전환
         </p>
 
         <div className="mt-6 flex flex-col gap-2.5">
@@ -75,6 +77,9 @@ export const PauseModal: React.FC<PauseModalProps> = ({
 interface ResultModalProps {
   snapshot: HudSnapshot;
   canReplay: boolean;
+  isNewBestScore?: boolean;
+  isNewBestTime?: boolean;
+  bestRecord?: CourseRecordStats;
   onWatchReplay: () => void;
   onRetry: () => void;
   onNextCourse: (nextId: CourseId) => void;
@@ -84,12 +89,16 @@ interface ResultModalProps {
 function getNextCourseId(current: CourseId): CourseId {
   if (current === 't-course') return 's-course';
   if (current === 's-course') return 'combined';
+  if (current === 'combined') return 'mock-exam';
   return 't-course';
 }
 
 export const ResultModal: React.FC<ResultModalProps> = ({
   snapshot,
   canReplay,
+  isNewBestScore,
+  isNewBestTime,
+  bestRecord,
   onWatchReplay,
   onRetry,
   onNextCourse,
@@ -97,6 +106,7 @@ export const ResultModal: React.FC<ResultModalProps> = ({
 }) => {
   const nextId = getNextCourseId(snapshot.courseId);
   const passed = snapshot.passed;
+  const feedbackList = buildCoachFeedback(snapshot);
 
   return (
     <div
@@ -105,10 +115,11 @@ export const ResultModal: React.FC<ResultModalProps> = ({
       aria-modal="true"
       aria-labelledby="result-title"
     >
-      <div className="w-full max-w-md rounded-xl border border-white/15 bg-[#0f1620] p-6 shadow-2xl">
-        <div className="flex items-center justify-between">
+      <div className="max-h-[92vh] w-full max-w-md overflow-y-auto rounded-xl border border-white/15 bg-[#0f1620] p-6 shadow-2xl">
+        <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-slate-400">
-            {COURSES[snapshot.courseId].title} 결과표
+            {COURSES[snapshot.courseId].title} ·{' '}
+            {snapshot.mode === 'exam' ? '실전 검정 결과' : '연습 결과'}
           </span>
           <span
             className={`font-mono-num text-xs font-extrabold ${
@@ -119,17 +130,24 @@ export const ResultModal: React.FC<ResultModalProps> = ({
           </span>
         </div>
 
-        <h2
-          id="result-title"
-          className={`mt-2 font-display text-3xl font-extrabold ${
-            passed ? 'text-emerald-400' : 'text-red-400'
-          }`}
-        >
-          {passed ? '합격 (PASS)' : '불합격 (FAIL)'}
-        </h2>
+        <div className="mt-2 flex items-baseline justify-between gap-2">
+          <h2
+            id="result-title"
+            className={`font-display text-3xl font-extrabold ${
+              passed ? 'text-emerald-400' : 'text-red-400'
+            }`}
+          >
+            {passed ? '합격 (PASS)' : '불합격 (FAIL)'}
+          </h2>
+          {(isNewBestScore || isNewBestTime) && (
+            <span className="rounded border border-amber-400/60 bg-amber-500/15 px-2 py-0.5 text-[11px] font-bold text-amber-300">
+              {isNewBestTime ? '최단 기록 갱신' : '최고 점수 갱신'}
+            </span>
+          )}
+        </div>
 
         {/* 3 Frozen Run Metric Tiles */}
-        <div className="mt-5 grid grid-cols-3 gap-2.5">
+        <div className="mt-4 grid grid-cols-3 gap-2.5">
           <div className="rounded-lg border border-white/10 bg-[#152030] p-3 text-center">
             <div className="text-[11px] text-slate-400">최종 점수</div>
             <div className="mt-1 font-mono-num text-xl font-extrabold text-white">
@@ -150,8 +168,20 @@ export const ResultModal: React.FC<ResultModalProps> = ({
           </div>
         </div>
 
+        {bestRecord && bestRecord.attempts > 0 && (
+          <div className="mt-2.5 flex items-center justify-between px-1 text-[11px] text-slate-400">
+            <span>
+              누적 기록: {bestRecord.passes}승 / {bestRecord.attempts}회 시도
+            </span>
+            <span className="font-mono-num text-slate-300">
+              최고 {bestRecord.bestScore}점
+              {bestRecord.bestTimeSec !== null ? ` · 최단 ${Math.round(bestRecord.bestTimeSec)}초` : ''}
+            </span>
+          </div>
+        )}
+
         {/* Itemized Deductions */}
-        <div className="mt-4 max-h-36 overflow-y-auto rounded-lg border border-white/10 bg-[#121b28] p-3">
+        <div className="mt-3 max-h-32 overflow-y-auto rounded-lg border border-white/10 bg-[#121b28] p-3">
           <div className="text-[11px] font-semibold text-slate-400">감점 내역</div>
           {snapshot.deductions.length === 0 ? (
             <p className="mt-1.5 text-xs font-medium text-emerald-300">
@@ -169,7 +199,19 @@ export const ResultModal: React.FC<ResultModalProps> = ({
           )}
         </div>
 
-        <div className="mt-5 flex flex-col gap-2.5">
+        {/* Post-run Diagnostic Coach Feedback */}
+        <div className="mt-3 rounded-lg border border-sky-400/25 bg-sky-950/35 p-3">
+          <div className="text-[11px] font-semibold text-sky-300">주행 코치 피드백</div>
+          <ul className="mt-1.5 space-y-1.5">
+            {feedbackList.map((tip, i) => (
+              <li key={i} className="text-xs leading-relaxed text-slate-200">
+                • {tip}
+              </li>
+            ))}
+          </ul>
+        </div>
+
+        <div className="mt-4 flex flex-col gap-2.5">
           {canReplay && (
             <button
               type="button"

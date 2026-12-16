@@ -1,4 +1,8 @@
-export type CourseId = 't-course' | 's-course' | 'combined';
+export type CourseId = 't-course' | 's-course' | 'combined' | 'mock-exam';
+
+export type PracticeMode = 'practice' | 'exam';
+
+export type TrafficSignalColor = 'green' | 'yellow' | 'red';
 
 export type Gear = 'P' | 'R' | 'D';
 
@@ -15,9 +19,19 @@ export interface Vec2 {
   z: number;
 }
 
+export interface CheckpointPreset {
+  id: string;
+  label: string;
+  courseId: CourseId;
+  x: number;
+  z: number;
+  yaw: number;
+  gear?: Gear;
+}
+
 export interface CurbSegment {
   id: string;
-  course: 't-course' | 's-course' | 'connector';
+  course: 't-course' | 's-course' | 'connector' | 'center';
   ax: number;
   az: number;
   bx: number;
@@ -70,6 +84,7 @@ export interface VehicleState {
   gear: Gear;
   handbrake: boolean;
   turnSignal: TurnSignal;
+  headlights: boolean;
   isBraking: boolean;
   autoReverseHoldTime: number;
 }
@@ -90,6 +105,7 @@ export type TCoursePhase =
 
 export interface CourseRunState {
   courseId: CourseId;
+  mode: PracticeMode;
   score: number;
   elapsedSec: number;
   tCourseTimerSec: number;
@@ -99,6 +115,21 @@ export interface CourseRunState {
   tConfirmed: boolean;
   sEntered: boolean;
   sCompleted: boolean;
+  // Mock-exam & Central functional track state
+  startCheckDone: boolean;
+  startCheckEvaluated: boolean;
+  hillEntered: boolean;
+  hillHoldSec: number;
+  hillConfirmed: boolean;
+  hillPassed: boolean;
+  hillAnchorZ: number | null;
+  hillRollbackPenalized: boolean;
+  signalCrossed: boolean;
+  hazardActive: boolean;
+  hazardRemainingSec: number;
+  hazardTriggered: boolean;
+  hazardCompleted: boolean;
+  hazardStoppedDone: boolean;
   curbHits: number;
   speedViolations: number;
   lastCurbHitTime: number;
@@ -127,16 +158,24 @@ export interface HudSnapshot {
   gear: Gear;
   handbrake: boolean;
   turnSignal: TurnSignal;
+  headlights: boolean;
   steerTurns: number; // -1.5 (right) to +1.5 (left)
   steerDegrees: number; // -540 to +540
   score: number;
+  mode: PracticeMode;
   elapsedSec: number;
   tCourseTimerSec: number;
   tPhase: TCoursePhase;
   tConfirmed: boolean;
   parkHoldRatio: number; // 0..1
+  hillHoldRatio: number; // 0..1
+  hillConfirmed: boolean;
+  signalColor: TrafficSignalColor;
+  hazardActive: boolean;
+  hazardRemainingSec: number;
   curbHits: number;
   objectiveText: string;
+  coachTip: string | null;
   stepIndex: number;
   stepTotal: number;
   toastMessage: string | null;
@@ -150,6 +189,7 @@ export interface HudSnapshot {
   failReason: string | null;
   deductions: DeductionRecord[];
   nearestCurbDist: number;
+  wheelClearances: [number, number, number, number]; // [FL, FR, RL, RR] in meters
   replayRecordedSec: number;
 }
 
@@ -173,6 +213,7 @@ export interface ReplayFrame {
   gear: Gear;
   handbrake: boolean;
   turnSignal: TurnSignal;
+  headlights: boolean;
   isBraking: boolean;
   score: number;
   tConfirmed: boolean;
@@ -208,4 +249,5 @@ export interface ReplayHudSnapshot {
   events: ReplayEvent[];
   trailPoints: Vec2[];
 }
+
 

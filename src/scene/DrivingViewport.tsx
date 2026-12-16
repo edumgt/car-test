@@ -2,12 +2,17 @@ import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { DrivingAudioEngine } from '../audio/drivingAudio';
-import { COURSES } from '../sim/courseData';
+import { COURSES, getGroundProfile } from '../sim/courseData';
 import {
   createCourseRunState,
+  findCurbContact,
+  getCoachTip,
   getObjectiveSummary,
+  getTrafficSignalColor,
+  HILL_CONFIRM_HOLD_SEC,
   PARK_CONFIRM_HOLD_SEC,
   stepCourseEvaluation,
+  triggerSuddenHazard,
 } from '../sim/courseEvaluator';
 import {
   advanceReplayPlayback,
@@ -17,11 +22,13 @@ import {
 } from '../sim/replayBuffer';
 import type {
   CameraMode,
+  CheckpointPreset,
   CourseId,
   CourseRunState,
   GameState,
   Gear,
   HudSnapshot,
+  PracticeMode,
   ReplayCameraMode,
   ReplayClip,
   ReplayEvent,
@@ -37,16 +44,20 @@ import {
   setVehicleGear,
   steeringAngleToTurns,
   stepVehiclePhysics,
+  toggleVehicleHeadlights,
   toggleVehicleTurnSignal,
 } from '../sim/vehiclePhysics';
 import { buildPracticeGroundWorld } from './practiceGroundScene';
 import { createTestVehicleRig } from './testVehicleMesh';
 
 export interface SimControllerHandle {
-  resetCourse: (courseId?: CourseId) => void;
+  resetCourse: (courseId?: CourseId, mode?: PracticeMode) => void;
+  jumpToCheckpoint: (cp: CheckpointPreset) => void;
   setGear: (gear: Gear) => void;
   toggleHandbrake: () => void;
   toggleTurnSignal: (sig: TurnSignal) => void;
+  toggleHeadlights: () => void;
+  triggerHazardDrill: () => void;
   centerSteering: () => void;
   setMuted: (muted: boolean) => void;
   unlockAudio: () => void;
@@ -62,6 +73,7 @@ export interface SimControllerHandle {
 interface DrivingViewportProps {
   gameState: GameState;
   courseId: CourseId;
+  practiceMode: PracticeMode;
   cameraMode: CameraMode;
   replayCameraMode: ReplayCameraMode;
   showGuides: boolean;
@@ -95,6 +107,7 @@ const _camCurrentLook = new THREE.Vector3();
 export const DrivingViewport: React.FC<DrivingViewportProps> = ({
   gameState,
   courseId,
+  practiceMode,
   cameraMode,
   replayCameraMode,
   showGuides,
@@ -110,6 +123,7 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
   const propsRef = useRef({
     gameState,
     courseId,
+    practiceMode,
     cameraMode,
     replayCameraMode,
     showGuides,
@@ -121,6 +135,7 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
   propsRef.current = {
     gameState,
     courseId,
+    practiceMode,
     cameraMode,
     replayCameraMode,
     showGuides,
@@ -203,9 +218,13 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
     const initialCourse = propsRef.current.courseId;
     const spawn = COURSES[initialCourse].spawn;
     let vehicle: VehicleState = createInitialVehicleState(spawn.x, spawn.z, spawn.yaw);
-    let runState: CourseRunState = createCourseRunState(initialCourse);
+    let runState: CourseRunState = createCourseRunState(
+      initialCourse,
+      propsRef.current.practiceMode
+    );
     let cameraInitialized = false;
     let nearestCurbDist = 5.0;
+    let latestWheelClearances: [number, number, number, number] = [9.9, 9.9, 9.9, 9.9];
 
     // Rolling 30-second Replay Recorder & active playback state
     const replayRecorder = new ReplayRecorder();
@@ -256,16 +275,27 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
         gear: vehicle.gear,
         handbrake: vehicle.handbrake,
         turnSignal: vehicle.turnSignal,
+        headlights: vehicle.headlights,
         steerTurns: turns,
         steerDegrees: degrees,
         score: runState.score,
+        mode: runState.mode,
         elapsedSec: runState.elapsedSec,
         tCourseTimerSec: runState.tCourseTimerSec,
         tPhase: runState.tPhase,
         tConfirmed: runState.tConfirmed,
         parkHoldRatio: Math.min(1, runState.parkHoldSec / PARK_CONFIRM_HOLD_SEC),
+        hillHoldRatio: Math.min(1, runState.hillHoldSec / HILL_CONFIRM_HOLD_SEC),
+        hillConfirmed: runState.hillConfirmed,
+        signalColor: getTrafficSignalColor(runState.elapsedSec),
+        hazardActive: runState.hazardActive,
+        hazardRemainingSec: runState.hazardRemainingSec,
         curbHits: runState.curbHits,
         objectiveText: obj.text,
+        coachTip:
+          runState.mode === 'practice' || propsRef.current.showGuides
+            ? getCoachTip(runState, vehicle, latestWheelClearances)
+            : null,
         stepIndex: obj.stepIndex,
         stepTotal: obj.stepTotal,
         toastMessage: runState.toastMessage,
@@ -279,6 +309,7 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
         failReason: runState.failReason,
         deductions: [...runState.deductions],
         nearestCurbDist,
+        wheelClearances: [...latestWheelClearances] as [number, number, number, number],
         replayRecordedSec: replayRecorder.getRecordedDuration(),
       };
     };
@@ -312,33 +343,98 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
     const applyReplayFrameVisuals = () => {
       if (!activeReplayClip) return;
       const sample = sampleReplayClip(activeReplayClip, replayTimeSec);
-      vehicleRig.updateVisuals(sample.vehicle, sample.t, propsRef.current.showGuides);
+      const prof = getGroundProfile(sample.vehicle.x, sample.vehicle.z, sample.vehicle.yaw);
+      const curbSample = findCurbContact(sample.vehicle, activeReplayClip.courseId);
+      world.setTrafficSignalColor(getTrafficSignalColor(sample.t));
+      vehicleRig.updateVisuals(
+        sample.vehicle,
+        sample.t,
+        propsRef.current.showGuides,
+        prof.height,
+        prof.pitch,
+        curbSample.wheelClearances
+      );
       if (sample.tConfirmed !== lastReplayConfirmed) {
         lastReplayConfirmed = sample.tConfirmed;
         world.setParkingConfirmed(sample.tConfirmed);
       }
     };
 
-    const resetCourse = (nextCourseId?: CourseId) => {
+    const resetCourse = (nextCourseId?: CourseId, nextMode?: PracticeMode) => {
       const targetCourse = nextCourseId ?? propsRef.current.courseId;
+      const targetMode = nextMode ?? propsRef.current.practiceMode;
       const sp = COURSES[targetCourse].spawn;
       vehicle = createInitialVehicleState(sp.x, sp.z, sp.yaw);
-      runState = createCourseRunState(targetCourse);
+      runState = createCourseRunState(targetCourse, targetMode);
       nearestCurbDist = 5.0;
+      latestWheelClearances = [9.9, 9.9, 9.9, 9.9];
       clearInputs();
       activeReplayClip = null;
       activeReplayTrail = [];
       replayRecorder.clear();
       replayRecorder.record(0, vehicle, runState, undefined, true);
       world.setParkingConfirmed(false);
+      world.setHillConfirmed(false);
+      world.setTrafficSignalColor(getTrafficSignalColor(0));
+      world.setHazardBeacon(false);
       world.setActiveCourseHighlight(targetCourse);
-      vehicleRig.updateVisuals(vehicle, 0, propsRef.current.showGuides);
+      const spProf = getGroundProfile(vehicle.x, vehicle.z, vehicle.yaw);
+      vehicleRig.updateVisuals(
+        vehicle,
+        0,
+        propsRef.current.showGuides,
+        spProf.height,
+        spProf.pitch,
+        latestWheelClearances
+      );
+      cameraInitialized = false;
+      propsRef.current.onHudUpdate(buildSnapshot());
+    };
+
+    const jumpToCheckpoint = (cp: CheckpointPreset) => {
+      audio.unlock();
+      vehicle = createInitialVehicleState(cp.x, cp.z, cp.yaw);
+      if (cp.gear) {
+        vehicle.gear = cp.gear;
+      }
+      runState = createCourseRunState(cp.courseId, propsRef.current.practiceMode);
+      if (cp.id === 'cp-hill-base') {
+        runState.startCheckDone = true;
+        runState.startCheckEvaluated = true;
+      }
+      runState.toastMessage = `체크포인트 이동 · ${cp.label}`;
+      runState.toastTone = 'info';
+      runState.toastExpirySec = 2.6;
+
+      const curbCheck = findCurbContact(vehicle, cp.courseId);
+      nearestCurbDist = curbCheck.minClearance;
+      latestWheelClearances = curbCheck.wheelClearances;
+      clearInputs();
+      activeReplayClip = null;
+      activeReplayTrail = [];
+      replayRecorder.clear();
+      replayRecorder.record(0, vehicle, runState, undefined, true);
+      world.setParkingConfirmed(false);
+      world.setHillConfirmed(false);
+      world.setTrafficSignalColor(getTrafficSignalColor(0));
+      world.setHazardBeacon(false);
+      world.setActiveCourseHighlight(cp.courseId);
+      const cpProf = getGroundProfile(vehicle.x, vehicle.z, vehicle.yaw);
+      vehicleRig.updateVisuals(
+        vehicle,
+        0,
+        propsRef.current.showGuides,
+        cpProf.height,
+        cpProf.pitch,
+        latestWheelClearances
+      );
       cameraInitialized = false;
       propsRef.current.onHudUpdate(buildSnapshot());
     };
 
     const controllerHandle: SimControllerHandle = {
       resetCourse,
+      jumpToCheckpoint,
       setGear: (gear) => {
         audio.unlock();
         if (setVehicleGear(vehicle, gear)) {
@@ -355,7 +451,23 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
       toggleTurnSignal: (sig) => {
         audio.unlock();
         toggleVehicleTurnSignal(vehicle, sig);
+        audio.playGearClick();
         propsRef.current.onHudUpdate(buildSnapshot());
+      },
+      toggleHeadlights: () => {
+        audio.unlock();
+        toggleVehicleHeadlights(vehicle);
+        audio.playGearClick();
+        propsRef.current.onHudUpdate(buildSnapshot());
+      },
+      triggerHazardDrill: () => {
+        audio.unlock();
+        if (!runState.finished && triggerSuddenHazard(runState)) {
+          world.setHazardBeacon(true);
+          audio.playHazardAlert();
+          audio.speakKorean('돌발! 정지 후 비상등을 켜세요');
+          propsRef.current.onHudUpdate(buildSnapshot());
+        }
       },
       centerSteering: () => {
         vehicle.steerAngle = 0;
@@ -380,7 +492,21 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
         const firstSample = sampleReplayClip(clip, 0);
         lastReplayConfirmed = firstSample.tConfirmed;
         world.setParkingConfirmed(firstSample.tConfirmed);
-        vehicleRig.updateVisuals(firstSample.vehicle, 0, propsRef.current.showGuides);
+        world.setTrafficSignalColor(getTrafficSignalColor(firstSample.t));
+        const firstProf = getGroundProfile(
+          firstSample.vehicle.x,
+          firstSample.vehicle.z,
+          firstSample.vehicle.yaw
+        );
+        const firstCurb = findCurbContact(firstSample.vehicle, clip.courseId);
+        vehicleRig.updateVisuals(
+          firstSample.vehicle,
+          0,
+          propsRef.current.showGuides,
+          firstProf.height,
+          firstProf.pitch,
+          firstCurb.wheelClearances
+        );
         cameraInitialized = false;
         const snap = buildReplaySnapshot();
         if (snap) propsRef.current.onReplayHudUpdate(snap);
@@ -390,7 +516,18 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
         activeReplayClip = null;
         activeReplayTrail = [];
         world.setParkingConfirmed(runState.tConfirmed);
-        vehicleRig.updateVisuals(vehicle, runState.elapsedSec, propsRef.current.showGuides);
+        world.setHillConfirmed(runState.hillConfirmed);
+        world.setTrafficSignalColor(getTrafficSignalColor(runState.elapsedSec));
+        world.setHazardBeacon(runState.hazardActive);
+        const liveProf = getGroundProfile(vehicle.x, vehicle.z, vehicle.yaw);
+        vehicleRig.updateVisuals(
+          vehicle,
+          runState.elapsedSec,
+          propsRef.current.showGuides,
+          liveProf.height,
+          liveProf.pitch,
+          latestWheelClearances
+        );
         cameraInitialized = false;
         propsRef.current.onHudUpdate(buildSnapshot());
       },
@@ -452,6 +589,12 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
           toggleVehicleTurnSignal(vehicle, 'left');
         } else if (e.code === 'KeyX' || e.code === 'BracketRight') {
           toggleVehicleTurnSignal(vehicle, 'right');
+        } else if (e.code === 'KeyE') {
+          toggleVehicleTurnSignal(vehicle, 'hazard');
+          audio.playGearClick();
+        } else if (e.code === 'KeyL') {
+          toggleVehicleHeadlights(vehicle);
+          audio.playGearClick();
         } else if (e.code === 'KeyC') {
           vehicle.steerAngle = 0;
         } else if (e.code === 'Backspace') {
@@ -497,7 +640,15 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
     }
 
     // Initial placement & initial HUD snapshot
-    vehicleRig.updateVisuals(vehicle, 0, propsRef.current.showGuides);
+    const initProf = getGroundProfile(vehicle.x, vehicle.z, vehicle.yaw);
+    vehicleRig.updateVisuals(
+      vehicle,
+      0,
+      propsRef.current.showGuides,
+      initProf.height,
+      initProf.pitch,
+      latestWheelClearances
+    );
     propsRef.current.onHudUpdate(buildSnapshot());
 
     let frameId = 0;
@@ -513,7 +664,8 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
       state: GameState,
       mode: ReplayCameraMode,
       targetVehicle: VehicleState,
-      activeCourse: CourseId
+      activeCourse: CourseId,
+      groundHeight = 0
     ) => {
       if (state === 'title') {
         titleOrbitAngle += dt * 0.14;
@@ -552,15 +704,15 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
       const rightZ = -sinY;
 
       if (mode === 'cockpit') {
-        // Authentic Korean left-hand-drive driver's eye view
+        // Authentic Korean left-hand-drive driver's eye view showing dashboard cowl & turning wheel
         _camDesired.set(
           targetVehicle.x - rightX * 0.34 + fwdX * 0.14,
-          1.24,
+          groundHeight + 1.26,
           targetVehicle.z - rightZ * 0.34 + fwdZ * 0.14
         );
         _camLook.set(
           _camDesired.x + fwdX * 14,
-          1.02,
+          groundHeight + 0.99,
           _camDesired.z + fwdZ * 14
         );
         camera.position.copy(_camDesired);
@@ -571,55 +723,64 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
       }
 
       if (mode === 'top') {
-        // High precision overhead view keeping the car centered in the open viewport above the bottom dock
-        _camDesired.set(targetVehicle.x, 19.0, targetVehicle.z + 2.4);
-        _camLook.set(targetVehicle.x, 0, targetVehicle.z + 0.6);
+        _camDesired.set(targetVehicle.x, groundHeight + 19.0, targetVehicle.z + 2.4);
+        _camLook.set(targetVehicle.x, groundHeight, targetVehicle.z + 0.6);
       } else if (mode === 'rear') {
-        // Low rear-quarter reverse parking angle looking down rear tires & curb lines
         _camDesired.set(
           targetVehicle.x - fwdX * 6.2 + rightX * 2.6,
-          3.4,
+          groundHeight + 3.4,
           targetVehicle.z - fwdZ * 6.2 + rightZ * 2.6
         );
-        _camLook.set(targetVehicle.x - fwdX * 1.4, 0.55, targetVehicle.z - fwdZ * 1.4);
+        _camLook.set(targetVehicle.x - fwdX * 1.4, groundHeight + 0.55, targetVehicle.z - fwdZ * 1.4);
       } else if (mode === 'course-cam') {
-        // Elevated trackside examiner-tower camera tailored to T-Course or S-Course
+        const isCenterSector =
+          activeCourse === 'mock-exam' && targetVehicle.x > -8 && targetVehicle.z > -13;
         const isTSector =
-          activeCourse === 't-course' || (activeCourse === 'combined' && targetVehicle.x < 0);
-        if (isTSector) {
+          activeCourse === 't-course' ||
+          ((activeCourse === 'combined' || activeCourse === 'mock-exam') && targetVehicle.x < -7);
+        if (isCenterSector) {
+          _camDesired.set(8.6, 11.8, 12.8);
+          _camLook.set(
+            targetVehicle.x * 0.72 - 0.3,
+            groundHeight + 0.85,
+            targetVehicle.z * 0.72 - 0.4
+          );
+        } else if (isTSector) {
           _camDesired.set(-5.2, 12.8, 16.5);
           _camLook.set(
             targetVehicle.x * 0.72 + -14.8 * 0.28,
-            0.75,
+            groundHeight + 0.75,
             targetVehicle.z * 0.72 + 1.5 * 0.28
           );
         } else {
           _camDesired.set(5.2, 13.0, 9.2);
           _camLook.set(
             targetVehicle.x * 0.72 + 18.0 * 0.28,
-            0.75,
-            targetVehicle.z * 0.72 + 0.0 * 0.28
+            groundHeight + 0.75,
+            targetVehicle.z * 0.72
           );
         }
       } else if (mode === 'orbit') {
-        // 360-degree inspection orbit around the vehicle (keeps rotating gently even when paused)
         replayOrbitAngle += dt * 0.42;
         const radius = 8.8;
         _camDesired.set(
           targetVehicle.x + Math.sin(replayOrbitAngle) * radius,
-          4.5,
+          groundHeight + 4.5,
           targetVehicle.z + Math.cos(replayOrbitAngle) * radius
         );
-        _camLook.set(targetVehicle.x, 0.75, targetVehicle.z);
+        _camLook.set(targetVehicle.x, groundHeight + 0.75, targetVehicle.z);
       } else {
-        // Default Chase Cam (pulls slightly higher & wider when in R for T-course visibility)
         const isRev = targetVehicle.gear === 'R';
         const dist = isRev ? 8.8 : 7.6;
         const height = isRev ? 5.2 : 3.8;
-        _camDesired.set(targetVehicle.x - fwdX * dist, height, targetVehicle.z - fwdZ * dist);
+        _camDesired.set(
+          targetVehicle.x - fwdX * dist,
+          groundHeight + height,
+          targetVehicle.z - fwdZ * dist
+        );
         _camLook.set(
           targetVehicle.x + fwdX * (isRev ? 0.4 : 2.6),
-          0.9,
+          groundHeight + 0.9,
           targetVehicle.z + fwdZ * (isRev ? 0.4 : 2.6)
         );
       }
@@ -709,10 +870,27 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
           world.setParkingConfirmed(sample.tConfirmed);
         }
 
+        const sampleProf = getGroundProfile(sample.vehicle.x, sample.vehicle.z, sample.vehicle.yaw);
+        const sampleCurb = findCurbContact(sample.vehicle, activeReplayClip.courseId);
+        world.setTrafficSignalColor(getTrafficSignalColor(sample.t));
         world.updateEffects(dt);
-        vehicleRig.updateVisuals(sample.vehicle, sample.t, curGuides);
+        vehicleRig.updateVisuals(
+          sample.vehicle,
+          sample.t,
+          curGuides,
+          sampleProf.height,
+          sampleProf.pitch,
+          sampleCurb.wheelClearances
+        );
         audio.update(dt, 0, 'P', false, false);
-        updateCamera(dt, curState, curReplayCam, sample.vehicle, activeReplayClip.courseId);
+        updateCamera(
+          dt,
+          curState,
+          curReplayCam,
+          sample.vehicle,
+          activeReplayClip.courseId,
+          sampleProf.height
+        );
 
         renderer.render(scene, camera);
 
@@ -731,14 +909,17 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
             steerRight: keyboardInput.steerRight || touchInput.steerRight,
           };
 
-          stepVehiclePhysics(vehicle, combinedInput, dt);
+          const preProf = getGroundProfile(vehicle.x, vehicle.z, vehicle.yaw);
+          stepVehiclePhysics(vehicle, combinedInput, dt, preProf.slopeSin);
           const evalRes = stepCourseEvaluation(runState, vehicle, dt);
           nearestCurbDist = evalRes.nearestCurbDist;
+          latestWheelClearances = evalRes.wheelClearances;
 
           const newEvents: Omit<ReplayEvent, 't'>[] = [];
           if (evalRes.events.curbHitSegmentId) {
             world.flashCurb(evalRes.events.curbHitSegmentId);
             audio.playCurbWarning();
+            audio.speakKorean('검지선 접촉');
             newEvents.push({
               type: 'curb-hit',
               label: '검지선 접촉',
@@ -752,7 +933,22 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
           if (evalRes.events.parkConfirmedNow) {
             world.setParkingConfirmed(true);
             audio.playConfirmChime();
+            audio.speakKorean('확인되었습니다');
             newEvents.push({ type: 'park-confirm', label: '주차 확인' });
+          }
+          if (evalRes.events.hillConfirmedNow) {
+            world.setHillConfirmed(true);
+            audio.playConfirmChime();
+            audio.speakKorean('경사로 정차 확인');
+          }
+          if (evalRes.events.hazardTriggeredNow) {
+            world.setHazardBeacon(true);
+            audio.playHazardAlert();
+            audio.speakKorean('돌발! 정지 후 비상등을 켜세요');
+          }
+          if (evalRes.events.hazardResolvedNow) {
+            world.setHazardBeacon(false);
+            audio.playGearClick();
           }
           if (evalRes.events.courseFinishedNow) {
             newEvents.push({
@@ -778,8 +974,19 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
           }
         }
 
+        world.setTrafficSignalColor(getTrafficSignalColor(runState.elapsedSec));
+        world.setHazardBeacon(runState.hazardActive);
         world.updateEffects(dt);
-        vehicleRig.updateVisuals(vehicle, runState.elapsedSec, curGuides && curState === 'playing');
+
+        const postProf = getGroundProfile(vehicle.x, vehicle.z, vehicle.yaw);
+        vehicleRig.updateVisuals(
+          vehicle,
+          runState.elapsedSec,
+          curGuides && curState === 'playing',
+          postProf.height,
+          postProf.pitch,
+          latestWheelClearances
+        );
         audio.update(
           dt,
           vehicle.speed,
@@ -787,7 +994,7 @@ export const DrivingViewport: React.FC<DrivingViewportProps> = ({
           vehicle.turnSignal !== 'none',
           curState === 'playing'
         );
-        updateCamera(dt, curState, curCam, vehicle, runState.courseId);
+        updateCamera(dt, curState, curCam, vehicle, runState.courseId, postProf.height);
 
         renderer.render(scene, camera);
 
